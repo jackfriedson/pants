@@ -48,9 +48,12 @@ impl Fingerprint {
     }
 
     pub fn from_hex_string(hex_string: &str) -> Result<Fingerprint, String> {
-        <[u8; FINGERPRINT_SIZE] as hex::FromHex>::from_hex(hex_string)
+        let res = <[u8; FINGERPRINT_SIZE] as hex::FromHex>::from_hex(hex_string)
             .map(Fingerprint)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| format!("{e:?}"));
+        #[cfg(feature = "nabrok-shadow")]
+        nabrok_shadow::verify_from_hex(hex_string, &res);
+        res
     }
 
     pub fn as_bytes(&self) -> &[u8; FINGERPRINT_SIZE] {
@@ -64,6 +67,8 @@ impl Fingerprint {
         for &byte in &self.0 {
             fmt::Write::write_fmt(&mut s, format_args!("{byte:02x}")).unwrap();
         }
+        #[cfg(feature = "nabrok-shadow")]
+        nabrok_shadow::verify_to_hex(self, &s);
         s
     }
 
@@ -72,7 +77,10 @@ impl Fingerprint {
     /// but short hash value from a prefix.
     ///
     pub fn prefix_hash(&self) -> u64 {
-        byteorder::BigEndian::read_u64(&self.0)
+        let prefix = byteorder::BigEndian::read_u64(&self.0);
+        #[cfg(feature = "nabrok-shadow")]
+        nabrok_shadow::verify_prefix_hash(self, prefix);
+        prefix
     }
 }
 
@@ -251,7 +259,10 @@ impl Digest {
         let mut hasher = Sha256::default();
         hasher.update(bytes);
 
-        Digest::new(Fingerprint::from_bytes(hasher.finalize()), bytes.len())
+        let digest = Digest::new(Fingerprint::from_bytes(hasher.finalize()), bytes.len());
+        #[cfg(feature = "nabrok-shadow")]
+        nabrok_shadow::verify_digest_of_bytes(bytes, digest);
+        digest
     }
 }
 
@@ -416,6 +427,9 @@ where
         Ok(expected_digest == async_copy_and_hash(reader, writer).await?)
     }
 }
+
+#[cfg(feature = "nabrok-shadow")]
+mod nabrok_shadow;
 
 #[cfg(test)]
 mod fingerprint_tests;
