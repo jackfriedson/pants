@@ -3,6 +3,32 @@
 
 use crate::{Digest, FINGERPRINT_SIZE, Fingerprint};
 
+const STATUS_OK: i32 = 0;
+const STATUS_MALFORMED: i32 = 1;
+const STATUS_INVALID_INPUT_LENGTH: i32 = 2;
+const STATUS_BUFFER_TOO_SMALL: i32 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+enum FfiStatus {
+    Ok,
+    Malformed,
+    InvalidInputLength,
+    BufferTooSmall,
+    Unknown(i32),
+}
+
+impl FfiStatus {
+    fn from_code(code: i32) -> Self {
+        match code {
+            STATUS_OK => Self::Ok,
+            STATUS_MALFORMED => Self::Malformed,
+            STATUS_INVALID_INPUT_LENGTH => Self::InvalidInputLength,
+            STATUS_BUFFER_TOO_SMALL => Self::BufferTooSmall,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
 unsafe extern "C" {
     fn nabrok_sha256_digest(
         data_ptr: *const u8,
@@ -60,13 +86,13 @@ fn ensure_blood_thread() {
 pub(crate) fn sha256_digest(bytes: &[u8]) -> Fingerprint {
     ensure_blood_thread();
     let mut out = [0_u8; FINGERPRINT_SIZE];
-    let rc = unsafe {
+    let status = FfiStatus::from_code(unsafe {
         nabrok_sha256_digest(bytes.as_ptr(), bytes.len(), out.as_mut_ptr(), out.len())
-    };
+    });
     assert_eq!(
-        rc,
-        0,
-        "nabrok_sha256_digest failed: rc={rc}, trap={}",
+        status,
+        FfiStatus::Ok,
+        "nabrok_sha256_digest failed: status={status:?}, trap={}",
         unsafe { blood_cdylib_last_trap() }
     );
     Fingerprint(out)
@@ -75,13 +101,13 @@ pub(crate) fn sha256_digest(bytes: &[u8]) -> Fingerprint {
 pub(crate) fn fingerprint_to_hex(fp: &Fingerprint) -> String {
     ensure_blood_thread();
     let mut out = [0_u8; FINGERPRINT_SIZE * 2];
-    let rc = unsafe {
+    let status = FfiStatus::from_code(unsafe {
         nabrok_fingerprint_to_hex(fp.0.as_ptr(), fp.0.len(), out.as_mut_ptr(), out.len())
-    };
+    });
     assert_eq!(
-        rc,
-        0,
-        "nabrok_fingerprint_to_hex failed: rc={rc}, trap={}",
+        status,
+        FfiStatus::Ok,
+        "nabrok_fingerprint_to_hex failed: status={status:?}, trap={}",
         unsafe { blood_cdylib_last_trap() }
     );
     String::from_utf8(out.to_vec()).expect("nabrok_fingerprint_to_hex returned non-UTF-8")
@@ -91,31 +117,38 @@ pub(crate) fn fingerprint_from_hex(hex_str: &str) -> Option<Fingerprint> {
     ensure_blood_thread();
     let bytes = hex_str.as_bytes();
     let mut out = [0_u8; FINGERPRINT_SIZE];
-    let rc = unsafe {
+    let status = FfiStatus::from_code(unsafe {
         nabrok_fingerprint_from_hex(bytes.as_ptr(), bytes.len(), out.as_mut_ptr(), out.len())
-    };
-    if rc == 0 {
-        Some(Fingerprint(out))
-    } else {
-        assert_eq!(
-            unsafe { blood_cdylib_last_trap() },
-            0,
-            "nabrok_fingerprint_from_hex trapped unexpectedly"
-        );
-        None
+    });
+    match status {
+        FfiStatus::Ok => Some(Fingerprint(out)),
+        FfiStatus::Malformed | FfiStatus::InvalidInputLength => {
+            assert_eq!(
+                unsafe { blood_cdylib_last_trap() },
+                0,
+                "nabrok_fingerprint_from_hex trapped unexpectedly"
+            );
+            None
+        }
+        FfiStatus::BufferTooSmall | FfiStatus::Unknown(_) => {
+            panic!(
+                "nabrok_fingerprint_from_hex harness error: status={status:?}, trap={}",
+                unsafe { blood_cdylib_last_trap() }
+            );
+        }
     }
 }
 
 pub(crate) fn fingerprint_prefix_hash(fp: &Fingerprint) -> u64 {
     ensure_blood_thread();
     let mut out = [0_u64; 1];
-    let rc = unsafe {
+    let status = FfiStatus::from_code(unsafe {
         nabrok_fingerprint_prefix_hash(fp.0.as_ptr(), fp.0.len(), out.as_mut_ptr(), out.len())
-    };
+    });
     assert_eq!(
-        rc,
-        0,
-        "nabrok_fingerprint_prefix_hash failed: rc={rc}, trap={}",
+        status,
+        FfiStatus::Ok,
+        "nabrok_fingerprint_prefix_hash failed: status={status:?}, trap={}",
         unsafe { blood_cdylib_last_trap() }
     );
     out[0]
@@ -179,7 +212,9 @@ mod tests {
 
     #[test]
     fn shadow_differential_corpus_and_benchmark() {
-        let sizes = [0_usize, 1, 3, 4, 31, 32, 55, 56, 63, 64, 65, 127, 128, 1024, 16_384, 65_536];
+        let sizes = [
+            0_usize, 1, 3, 4, 31, 32, 55, 56, 63, 64, 65, 127, 128, 1024, 16_384, 65_536,
+        ];
         for (idx, &size) in sizes.iter().enumerate() {
             let payload = prng_bytes((idx as u64) + 1, size);
             let rust_digest = Digest::of_bytes(&payload);
@@ -199,7 +234,10 @@ mod tests {
             let mut hasher = sha2::Sha256::new();
             use sha2::Digest as _;
             hasher.update(&bench_payload);
-            rust_last = Digest::new(Fingerprint::from_bytes(hasher.finalize()), bench_payload.len());
+            rust_last = Digest::new(
+                Fingerprint::from_bytes(hasher.finalize()),
+                bench_payload.len(),
+            );
         }
         let rust_elapsed = t_rust.elapsed();
 
